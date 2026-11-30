@@ -11,7 +11,7 @@ A Rust implementation of [CBOR-LD-ex](https://github.com/jemsbhai/cbor-ld-ex), p
 - **Algebraic closure** — All operations preserve the SL invariant b̂+d̂+û = 2ⁿ−1 exactly
 - **93% bit efficiency** — Shannon-optimal encoding, 37× smaller than JSON-LD
 - **`no_std` support** — Runs on bare-metal, WASM, and ESP32 targets
-- **Byte-for-byte interop target** — Designed for byte-level compatibility with the Python reference implementation; cross-validation against the current Python release is being re-run
+- **Byte-for-byte interop, verified** — Cross-validated against the Python reference implementation (cbor-ld-ex 0.3.0) on 2026-11-30 over a 121-case suite: byte-identical for all annotations (every tier and precision mode, including float32 and delta), temporal extensions, and multinomial payloads. The only differences are document-level float width (CBOR library policy) and the provenance chain format, which follows a different design in this crate
 
 ## Design Axioms
 
@@ -23,7 +23,7 @@ A Rust implementation of [CBOR-LD-ex](https://github.com/jemsbhai/cbor-ld-ex), p
 
 ```toml
 [dependencies]
-cborld-ex = "0.1"
+cborld-ex = "0.3"
 ```
 
 ```rust
@@ -38,8 +38,8 @@ let header = Header::Tier1(Tier1Header {
     precision_mode: PrecisionMode::Bits8,
 });
 
-let (b_q, d_q, u_q, a_q) = quantize_binomial(0.85, 0.05, 0.10, 0.50, 8);
-// b̂=217, d̂=13, û=25 (derived), â=128
+let q = quantize_binomial(0.85, 0.05, 0.10, 0.50, 8).unwrap();
+// q.belief = 217, q.disbelief = 13, q.uncertainty = 25 (derived), q.base_rate = 128
 // Total wire cost: 4 bytes. JSON-LD equivalent: ~148 bytes.
 ```
 

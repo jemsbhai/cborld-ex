@@ -30,7 +30,8 @@ pub enum PrecisionMode {
     Bits8 = 0b00,
     Bits16 = 0b01,
     Bits32 = 0b10,
-    Reserved = 0b11,
+    /// Delta mode (§7.6): 2-byte signed (Δb̂, Δd̂) int8 payload.
+    Delta8 = 0b11,
 }
 
 /// 4-bit operator ID (Table 2, §5.2).
@@ -139,7 +140,7 @@ impl PrecisionMode {
             0b00 => Ok(Self::Bits8),
             0b01 => Ok(Self::Bits16),
             0b10 => Ok(Self::Bits32),
-            0b11 => Ok(Self::Reserved),
+            0b11 => Ok(Self::Delta8),
             other => Err(HeaderError::InvalidPrecisionMode(other)),
         }
     }
@@ -383,7 +384,7 @@ mod tests {
         );
         assert_eq!(
             PrecisionMode::from_bits(0b11).unwrap(),
-            PrecisionMode::Reserved
+            PrecisionMode::Delta8
         );
     }
 
@@ -469,13 +470,13 @@ mod tests {
     #[test]
     fn test_tier1_all_bits_set() {
         // compliance=INSUFFICIENT(10), delegation=true(1), tier=CONSTRAINED(00),
-        // has_opinion=true(1), precision=RESERVED(11)
+        // has_opinion=true(1), precision=DELTA_8(11)
         // Byte 0: [10][1][00][1][11] = 0b1010_0111 = 0xA7
         let header = Header::Tier1(Tier1Header {
             compliance_status: ComplianceStatus::Insufficient,
             delegation_flag: true,
             has_opinion: true,
-            precision_mode: PrecisionMode::Reserved,
+            precision_mode: PrecisionMode::Delta8,
         });
         let encoded = encode_header(&header);
         assert_eq!(encoded[0], 0xA7);
@@ -506,7 +507,7 @@ mod tests {
             PrecisionMode::Bits8,
             PrecisionMode::Bits16,
             PrecisionMode::Bits32,
-            PrecisionMode::Reserved,
+            PrecisionMode::Delta8,
         ];
 
         for &cs in &statuses {
@@ -863,7 +864,7 @@ mod tests {
                 }
                 Err(_) => {
                     // Some combinations may have invalid enum values —
-                    // that's expected for PrecisionMode::Reserved etc.
+                    // that's expected for reserved compliance values etc.
                     // We only require that VALID headers roundtrip.
                 }
             }

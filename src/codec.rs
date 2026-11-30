@@ -280,7 +280,7 @@ pub fn decode(
 mod tests {
     use super::*;
     use crate::header::*;
-    use crate::opinion::QuantizedBinomial;
+    use crate::opinion::{OpinionPayload, QuantizedBinomial};
 
     // =================================================================
     // Helper: build a simple test document
@@ -305,12 +305,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         }
     }
@@ -551,12 +551,12 @@ mod tests {
                 sub_tier_depth: 0,
                 source_count: 5,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         };
         let bytes = encode(&doc, &ann, None).unwrap();
@@ -601,12 +601,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits16,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 55705,
                 disbelief: 3277,
                 uncertainty: 6553,
                 base_rate: 32768,
-            }),
+            })),
             extensions: None,
         };
         let bytes = encode(&doc, &ann, None).unwrap();

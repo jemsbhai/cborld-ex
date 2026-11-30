@@ -29,7 +29,7 @@
 use crate::annotation::Annotation;
 use crate::codec::{self, CodecError, ContextRegistry};
 use crate::header::{ComplianceStatus, Header, PrecisionMode};
-use crate::opinion::dequantize_binomial;
+use crate::opinion::{dequantize_binomial, OpinionPayload};
 
 use ciborium::Value;
 
@@ -144,7 +144,7 @@ pub fn derive_qos(annotation: &Annotation) -> u8 {
         return 1; // Default
     }
 
-    let q = annotation.opinion.as_ref().unwrap();
+    let payload = annotation.opinion.as_ref().unwrap();
 
     let precision = match &annotation.header {
         Header::Tier1(h) => h.precision_mode,
@@ -152,15 +152,24 @@ pub fn derive_qos(annotation: &Annotation) -> u8 {
         Header::Tier3(h) => h.precision_mode,
     };
 
-    let precision_bits = match precision {
-        PrecisionMode::Bits8 => 8,
-        PrecisionMode::Bits16 => 16,
-        PrecisionMode::Bits32 => 32,
-        PrecisionMode::Reserved => return 1,
+    // Mechanical update for the opinion payload enum (the opinion
+    // representation change in annotation.rs); transport QoS
+    // semantics are unchanged. Delta payloads carry no absolute
+    // opinion, so they take the default, as Reserved did before.
+    let (b, u, a) = match (precision, payload) {
+        (PrecisionMode::Bits8, OpinionPayload::Quantized(q)) => {
+            let (b, _d, u, a) =
+                dequantize_binomial(q, 8).expect("valid quantized opinion should dequantize");
+            (b, u, a)
+        }
+        (PrecisionMode::Bits16, OpinionPayload::Quantized(q)) => {
+            let (b, _d, u, a) =
+                dequantize_binomial(q, 16).expect("valid quantized opinion should dequantize");
+            (b, u, a)
+        }
+        (PrecisionMode::Bits32, OpinionPayload::Float(f)) => (f.belief, f.uncertainty, f.base_rate),
+        _ => return 1,
     };
-
-    let (b, _d, u, a) =
-        dequantize_binomial(q, precision_bits).expect("valid quantized opinion should dequantize");
 
     let projected = b + a * u;
 
@@ -258,7 +267,7 @@ fn sanitize_topic_segment(segment: &str) -> String {
 mod tests {
     use super::*;
     use crate::header::*;
-    use crate::opinion::QuantizedBinomial;
+    use crate::opinion::{OpinionPayload, QuantizedBinomial};
 
     // =============================================================
     // Helpers
@@ -287,12 +296,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         }
     }
@@ -527,12 +536,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 230,
                 disbelief: 5,
                 uncertainty: 20,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         };
 
@@ -554,12 +563,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 153,
                 disbelief: 26,
                 uncertainty: 76,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         };
 
@@ -581,12 +590,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            opinion: Some(QuantizedBinomial {
+            opinion: Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 26,
                 disbelief: 77,
                 uncertainty: 152,
                 base_rate: 128,
-            }),
+            })),
             extensions: None,
         };
 

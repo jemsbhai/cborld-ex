@@ -16,7 +16,8 @@ use crate::header::{
     decode_header, encode_header, header_size, Header, HeaderError, PrecisionMode,
 };
 use crate::opinion::{
-    decode_opinion_bytes, encode_opinion_bytes, opinion_wire_size, OpinionError, QuantizedBinomial,
+    decode_delta_bytes, decode_opinion_bytes, decode_opinion_f32, encode_delta_bytes,
+    encode_opinion_bytes, encode_opinion_f32, OpinionError, OpinionPayload,
 };
 
 // When the `alloc` feature is enabled (implied by `std`), annotations
@@ -40,6 +41,10 @@ pub enum AnnotationError {
     MissingOpinion,
     /// has_opinion is false but opinion payload was provided.
     UnexpectedOpinion,
+    /// The opinion payload variant does not match the header
+    /// precision mode (e.g. a quantized payload under a Bits32
+    /// header, or a float payload under a Bits8 header).
+    OpinionModeMismatch,
     /// Temporal extension encoding/decoding error.
     #[cfg(feature = "alloc")]
     Temporal(TemporalError),
@@ -75,7 +80,12 @@ impl From<TemporalError> for AnnotationError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Annotation {
     pub header: Header,
-    pub opinion: Option<QuantizedBinomial>,
+    /// Opinion payload (present iff the header's has_opinion flag is
+    /// set). The variant must match the header precision_mode:
+    /// Quantized for Bits8/Bits16, Float for Bits32, Delta for
+    /// Delta8 — mirroring Python, where the annotation opinion
+    /// tuple's representation depends on the precision mode.
+    pub opinion: Option<OpinionPayload>,
     /// Temporal and trigger extensions (§7). Requires `alloc` feature.
     ///
     /// When present, encoded as a bit-packed block appended after the
@@ -90,7 +100,7 @@ impl Annotation {
     ///
     /// Works identically across all feature flag configurations.
     /// This is the primary constructor for Tier 1 constrained devices.
-    pub fn new(header: Header, opinion: Option<QuantizedBinomial>) -> Self {
+    pub fn new(header: Header, opinion: Option<OpinionPayload>) -> Self {
         Self {
             header,
             opinion,
@@ -105,7 +115,7 @@ impl Annotation {
     #[cfg(feature = "alloc")]
     pub fn with_extensions(
         header: Header,
-        opinion: Option<QuantizedBinomial>,
+        opinion: Option<OpinionPayload>,
         extensions: Option<ExtensionBlock>,
     ) -> Self {
         Self {
@@ -116,13 +126,65 @@ impl Annotation {
     }
 }
 
-/// Map PrecisionMode to the integer precision value.
-fn precision_value(pm: PrecisionMode) -> u8 {
+/// Wire size of an opinion payload under a precision mode:
+/// 3 bytes (8-bit), 6 bytes (16-bit), 12 bytes (32-bit float),
+/// 2 bytes (delta, §7.6) — mirroring Python's `opinion_wire_size`
+/// and `_DELTA_WIRE_SIZE`.
+fn payload_wire_size(pm: PrecisionMode) -> usize {
     match pm {
-        PrecisionMode::Bits8 => 8,
-        PrecisionMode::Bits16 => 16,
-        PrecisionMode::Bits32 => 32,
-        PrecisionMode::Reserved => 8, // fallback; shouldn't encode with Reserved
+        PrecisionMode::Bits8 => 3,
+        PrecisionMode::Bits16 => 6,
+        PrecisionMode::Bits32 => 12,
+        PrecisionMode::Delta8 => 2,
+    }
+}
+
+/// Encode an opinion payload to its wire bytes, dispatching on the
+/// header precision mode (mirrors Python `encode_annotation`).
+///
+/// The payload variant must match the mode; a mismatch is
+/// `AnnotationError::OpinionModeMismatch`.
+fn encode_payload(
+    pm: PrecisionMode,
+    payload: &OpinionPayload,
+    buf: &mut [u8],
+) -> Result<usize, AnnotationError> {
+    match (pm, payload) {
+        (PrecisionMode::Bits8, OpinionPayload::Quantized(q)) => {
+            let op_buf = encode_opinion_bytes(q.belief, q.disbelief, q.base_rate, 8)?;
+            buf[..3].copy_from_slice(&op_buf[..3]);
+            Ok(3)
+        }
+        (PrecisionMode::Bits16, OpinionPayload::Quantized(q)) => {
+            let op_buf = encode_opinion_bytes(q.belief, q.disbelief, q.base_rate, 16)?;
+            buf[..6].copy_from_slice(&op_buf[..6]);
+            Ok(6)
+        }
+        (PrecisionMode::Bits32, OpinionPayload::Float(f)) => {
+            let op_buf = encode_opinion_f32(f.belief, f.disbelief, f.base_rate);
+            buf[..12].copy_from_slice(&op_buf);
+            Ok(12)
+        }
+        (PrecisionMode::Delta8, OpinionPayload::Delta(db, dd)) => {
+            let op_buf = encode_delta_bytes(*db as i32, *dd as i32)?;
+            buf[..2].copy_from_slice(&op_buf);
+            Ok(2)
+        }
+        _ => Err(AnnotationError::OpinionModeMismatch),
+    }
+}
+
+/// Decode an opinion payload from its wire bytes, dispatching on
+/// the header precision mode (mirrors Python `decode_annotation`).
+fn decode_payload(pm: PrecisionMode, data: &[u8]) -> Result<OpinionPayload, AnnotationError> {
+    match pm {
+        PrecisionMode::Bits8 => Ok(OpinionPayload::Quantized(decode_opinion_bytes(data, 8)?)),
+        PrecisionMode::Bits16 => Ok(OpinionPayload::Quantized(decode_opinion_bytes(data, 16)?)),
+        PrecisionMode::Bits32 => Ok(OpinionPayload::Float(decode_opinion_f32(data)?)),
+        PrecisionMode::Delta8 => {
+            let (db, dd) = decode_delta_bytes(data)?;
+            Ok(OpinionPayload::Delta(db, dd))
+        }
     }
 }
 
@@ -172,11 +234,10 @@ pub fn encode_annotation(ann: &Annotation) -> Result<([u8; 16], usize), Annotati
 
     if ho {
         let op = ann.opinion.as_ref().unwrap();
-        let prec = precision_value(precision_mode(&ann.header));
         // Wire format: transmit (b̂, d̂, â) only. û is derived by decoder.
-        let op_buf = encode_opinion_bytes(op.belief, op.disbelief, op.base_rate, prec)?;
-        let op_size = opinion_wire_size(prec)?;
-        buf[offset..offset + op_size].copy_from_slice(&op_buf[..op_size]);
+        // Delta mode transmits the 2-byte (Δb̂, Δd̂) pair instead (§7.6).
+        let pm = precision_mode(&ann.header);
+        let op_size = encode_payload(pm, op, &mut buf[offset..offset + 12])?;
         offset += op_size;
     }
 
@@ -193,15 +254,15 @@ pub fn decode_annotation(data: &[u8]) -> Result<Annotation, AnnotationError> {
     let hsize = header_size(&hdr);
 
     let opinion = if has_opinion(&hdr) {
-        let prec = precision_value(precision_mode(&hdr));
-        let op_size = opinion_wire_size(prec)?;
+        let pm = precision_mode(&hdr);
+        let op_size = payload_wire_size(pm);
         if data.len() < hsize + op_size {
             return Err(AnnotationError::Opinion(OpinionError::InsufficientData {
                 expected: op_size,
                 got: data.len() - hsize,
             }));
         }
-        Some(decode_opinion_bytes(&data[hsize..hsize + op_size], prec)?)
+        Some(decode_payload(pm, &data[hsize..hsize + op_size])?)
     } else {
         None
     };
@@ -258,15 +319,15 @@ pub fn decode_annotation_full(data: &[u8]) -> Result<Annotation, AnnotationError
     let mut consumed = hsize;
 
     let opinion = if has_opinion(&hdr) {
-        let prec = precision_value(precision_mode(&hdr));
-        let op_size = opinion_wire_size(prec)?;
+        let pm = precision_mode(&hdr);
+        let op_size = payload_wire_size(pm);
         if data.len() < consumed + op_size {
             return Err(AnnotationError::Opinion(OpinionError::InsufficientData {
                 expected: op_size,
                 got: data.len() - consumed,
             }));
         }
-        let op = decode_opinion_bytes(&data[consumed..consumed + op_size], prec)?;
+        let op = decode_payload(pm, &data[consumed..consumed + op_size])?;
         consumed += op_size;
         Some(op)
     } else {
@@ -290,6 +351,7 @@ pub fn decode_annotation_full(data: &[u8]) -> Result<Annotation, AnnotationError
 mod tests {
     use super::*;
     use crate::header::{ComplianceStatus, OperatorId, Tier1Header, Tier2Header, Tier3Header};
+    use crate::opinion::QuantizedBinomial;
 
     // =================================================================
     // Tier 1 annotation encode — header only (no opinion)
@@ -325,12 +387,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&ann).unwrap();
         // 1 byte header + 3 bytes opinion = 4 bytes total
@@ -354,12 +416,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits16,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 55705,
                 disbelief: 3277,
                 uncertainty: 6553,
                 base_rate: 32768,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&ann).unwrap();
         // 1 byte header + 6 bytes opinion = 7 bytes
@@ -386,12 +448,12 @@ mod tests {
                 sub_tier_depth: 0,
                 source_count: 5,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&ann).unwrap();
         // 4 byte header + 3 bytes opinion = 7 bytes
@@ -458,12 +520,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&original).unwrap();
         let decoded = decode_annotation(&buf[..len]).unwrap();
@@ -479,12 +541,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits16,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 55705,
                 disbelief: 3277,
                 uncertainty: 6553,
                 base_rate: 32768,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&original).unwrap();
         let decoded = decode_annotation(&buf[..len]).unwrap();
@@ -506,12 +568,12 @@ mod tests {
                 sub_tier_depth: 3,
                 source_count: 42,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 200,
                 disbelief: 30,
                 uncertainty: 25,
                 base_rate: 100,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&original).unwrap();
         let decoded = decode_annotation(&buf[..len]).unwrap();
@@ -534,12 +596,12 @@ mod tests {
                 has_trust_info: true,
                 sub_tier_depth: 9,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 150,
                 disbelief: 50,
                 uncertainty: 55,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&original).unwrap();
         let decoded = decode_annotation(&buf[..len]).unwrap();
@@ -601,12 +663,12 @@ mod tests {
                 has_opinion: false,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 100,
                 disbelief: 50,
                 uncertainty: 105,
                 base_rate: 128,
-            }),
+            })),
         );
         assert_eq!(
             encode_annotation(&ann),
@@ -654,12 +716,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 200,
                 disbelief: 30,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (_, len) = encode_annotation(&ann).unwrap();
         assert_eq!(len, 4);
@@ -678,12 +740,12 @@ mod tests {
                 sub_tier_depth: 0,
                 source_count: 0,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 200,
                 disbelief: 30,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (_, len) = encode_annotation(&ann).unwrap();
         assert_eq!(len, 7);
@@ -702,12 +764,12 @@ mod tests {
                 sub_tier_depth: 0,
                 source_count: 0,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 50000,
                 disbelief: 10000,
                 uncertainty: 5535,
                 base_rate: 32768,
-            }),
+            })),
         );
         let (_, len) = encode_annotation(&ann).unwrap();
         assert_eq!(len, 10);
@@ -730,12 +792,12 @@ mod tests {
                 has_opinion: true,
                 precision_mode: PrecisionMode::Bits8,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&ann).unwrap();
         assert_eq!(&buf[..len], &[0x04, 0xD9, 0x0D, 0x80]);
@@ -761,12 +823,12 @@ mod tests {
                 sub_tier_depth: 0,
                 source_count: 5,
             }),
-            Some(QuantizedBinomial {
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
                 belief: 217,
                 disbelief: 13,
                 uncertainty: 25,
                 base_rate: 128,
-            }),
+            })),
         );
         let (buf, len) = encode_annotation(&ann).unwrap();
         assert_eq!(&buf[..len], &[0x0C, 0x13, 0x10, 0x05, 0xD9, 0x0D, 0x80]);
@@ -819,8 +881,8 @@ mod tests {
                 // With opinion at each precision
                 for &pm in &precisions {
                     let op = match pm {
-                        PrecisionMode::Bits8 => opinions_8bit,
-                        PrecisionMode::Bits16 => opinions_16bit,
+                        PrecisionMode::Bits8 => OpinionPayload::Quantized(opinions_8bit),
+                        PrecisionMode::Bits16 => OpinionPayload::Quantized(opinions_16bit),
                         _ => unreachable!(),
                     };
                     let ann = Annotation::new(
@@ -841,6 +903,147 @@ mod tests {
                 }
             }
         }
+    }
+
+    // =================================================================
+    // 32-bit float mode (precision 0b10) — parity acceptance cases
+    // =================================================================
+
+    #[test]
+    fn test_tier1_float32_annotation_matches_python() {
+        // Parity case t1-canon-32: opinion (0.85, 0.05, 0.10, 0.50),
+        // Tier 1, precision mode 10. Python annotation bytes:
+        // 06 3f59999a 3d4ccccd 3f000000
+        let ann = Annotation::new(
+            Header::Tier1(Tier1Header {
+                compliance_status: ComplianceStatus::Compliant,
+                delegation_flag: false,
+                has_opinion: true,
+                precision_mode: PrecisionMode::Bits32,
+            }),
+            Some(OpinionPayload::Float(crate::opinion::FloatBinomial {
+                belief: 0.85,
+                disbelief: 0.05,
+                uncertainty: 0.10,
+                base_rate: 0.50,
+            })),
+        );
+        let (buf, len) = encode_annotation(&ann).unwrap();
+        assert_eq!(
+            &buf[..len],
+            &[0x06, 0x3f, 0x59, 0x99, 0x9a, 0x3d, 0x4c, 0xcc, 0xcd, 0x3f, 0x00, 0x00, 0x00]
+        );
+
+        // Decode: values are the exact f32s widened to f64; u derived.
+        let decoded = decode_annotation(&buf[..len]).unwrap();
+        match decoded.opinion {
+            Some(OpinionPayload::Float(f)) => {
+                assert_eq!(f.belief, 0.85f32 as f64);
+                assert_eq!(f.disbelief, 0.05f32 as f64);
+                assert_eq!(f.base_rate, 0.5f32 as f64);
+                assert_eq!(f.uncertainty, 1.0 - (0.85f32 as f64) - (0.05f32 as f64));
+            }
+            other => panic!("expected Float payload, got {other:?}"),
+        }
+
+        // Python bytes decode identically in Rust.
+        let py = [
+            0x06, 0x3f, 0x59, 0x99, 0x9a, 0x3d, 0x4c, 0xcc, 0xcd, 0x3f, 0x00, 0x00, 0x00,
+        ];
+        let decoded_py = decode_annotation(&py).unwrap();
+        assert_eq!(decoded_py, decoded);
+    }
+
+    // =================================================================
+    // Delta mode (precision 0b11, §7.6) — parity cases
+    // =================================================================
+
+    #[test]
+    fn test_tier1_delta_annotation_matches_python() {
+        // Parity cases delta-basic / delta-extremes / delta-zero /
+        // delta-max: Python annotation bytes 07 0afb, 07 807f,
+        // 07 0000, 07 7f80.
+        let cases: [((i8, i8), [u8; 3]); 4] = [
+            ((10, -5), [0x07, 0x0a, 0xfb]),
+            ((-128, 127), [0x07, 0x80, 0x7f]),
+            ((0, 0), [0x07, 0x00, 0x00]),
+            ((127, -128), [0x07, 0x7f, 0x80]),
+        ];
+        for ((db, dd), expected) in cases {
+            let ann = Annotation::new(
+                Header::Tier1(Tier1Header {
+                    compliance_status: ComplianceStatus::Compliant,
+                    delegation_flag: false,
+                    has_opinion: true,
+                    precision_mode: PrecisionMode::Delta8,
+                }),
+                Some(OpinionPayload::Delta(db, dd)),
+            );
+            let (buf, len) = encode_annotation(&ann).unwrap();
+            assert_eq!(&buf[..len], &expected, "encode ({db}, {dd})");
+
+            // Python bytes decode in Rust.
+            let decoded = decode_annotation(&expected).unwrap();
+            assert_eq!(decoded.opinion, Some(OpinionPayload::Delta(db, dd)));
+        }
+    }
+
+    #[test]
+    fn test_opinion_mode_mismatch_errors() {
+        // Quantized payload under a Bits32 header.
+        let ann = Annotation::new(
+            Header::Tier1(Tier1Header {
+                compliance_status: ComplianceStatus::Compliant,
+                delegation_flag: false,
+                has_opinion: true,
+                precision_mode: PrecisionMode::Bits32,
+            }),
+            Some(OpinionPayload::Quantized(QuantizedBinomial {
+                belief: 1,
+                disbelief: 2,
+                uncertainty: 252,
+                base_rate: 3,
+            })),
+        );
+        assert_eq!(
+            encode_annotation(&ann),
+            Err(AnnotationError::OpinionModeMismatch)
+        );
+
+        // Float payload under a Bits8 header.
+        let ann = Annotation::new(
+            Header::Tier1(Tier1Header {
+                compliance_status: ComplianceStatus::Compliant,
+                delegation_flag: false,
+                has_opinion: true,
+                precision_mode: PrecisionMode::Bits8,
+            }),
+            Some(OpinionPayload::Float(crate::opinion::FloatBinomial {
+                belief: 0.5,
+                disbelief: 0.25,
+                uncertainty: 0.25,
+                base_rate: 0.5,
+            })),
+        );
+        assert_eq!(
+            encode_annotation(&ann),
+            Err(AnnotationError::OpinionModeMismatch)
+        );
+
+        // Delta payload under a Bits16 header.
+        let ann = Annotation::new(
+            Header::Tier1(Tier1Header {
+                compliance_status: ComplianceStatus::Compliant,
+                delegation_flag: false,
+                has_opinion: true,
+                precision_mode: PrecisionMode::Bits16,
+            }),
+            Some(OpinionPayload::Delta(1, -1)),
+        );
+        assert_eq!(
+            encode_annotation(&ann),
+            Err(AnnotationError::OpinionModeMismatch)
+        );
     }
 
     // =================================================================
@@ -878,12 +1081,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_EXPONENTIAL,
@@ -924,12 +1127,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
             );
 
             let (core_buf, core_len) = encode_annotation(&ann).unwrap();
@@ -955,12 +1158,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_EXPONENTIAL,
@@ -994,12 +1197,12 @@ mod tests {
                     sub_tier_depth: 0,
                     source_count: 5,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 200,
                     disbelief: 30,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: None,
                     triggers: Some(vec![
@@ -1033,12 +1236,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 150,
                     disbelief: 50,
                     uncertainty: 55,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_STEP,
@@ -1077,12 +1280,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
             );
 
             // Encode with core encoder (no extensions on wire)
@@ -1115,12 +1318,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_EXPONENTIAL,
@@ -1183,12 +1386,12 @@ mod tests {
                     has_opinion: true,
                     precision_mode: PrecisionMode::Bits8,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 217,
                     disbelief: 13,
                     uncertainty: 25,
                     base_rate: 128,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_EXPONENTIAL,
@@ -1229,12 +1432,12 @@ mod tests {
                         has_opinion: true,
                         precision_mode: PrecisionMode::Bits8,
                     }),
-                    Some(QuantizedBinomial {
+                    Some(OpinionPayload::Quantized(QuantizedBinomial {
                         belief: 200,
                         disbelief: 30,
                         uncertainty: 25,
                         base_rate: 128,
-                    }),
+                    })),
                     Some(ExtensionBlock {
                         temporal: Some(TemporalBlock {
                             decay_fn: df,
@@ -1270,12 +1473,12 @@ mod tests {
                     sub_tier_depth: 0,
                     source_count: 3,
                 }),
-                Some(QuantizedBinomial {
+                Some(OpinionPayload::Quantized(QuantizedBinomial {
                     belief: 55705,
                     disbelief: 3277,
                     uncertainty: 6553,
                     base_rate: 32768,
-                }),
+                })),
                 Some(ExtensionBlock {
                     temporal: Some(TemporalBlock {
                         decay_fn: DECAY_EXPONENTIAL,

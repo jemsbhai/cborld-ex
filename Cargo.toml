@@ -1,6 +1,6 @@
 [package]
 name = "cborld-ex"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Muntaser Syed <jemsbhai@gmail.com>"]
 license = "MIT"
@@ -33,14 +33,14 @@ digest = ["dep:sha2"]
 #
 # Usage:
 #   [dependencies]
-#   cborld-ex = "0.2"                                    # full std (default)
-#   cborld-ex = { version = "0.2", features = ["alloc"], default-features = false }  # no_std + alloc
-#   cborld-ex = { version = "0.2", features = ["digest"], default-features = false } # no_std + SHA-256
-#   cborld-ex = { version = "0.2", default-features = false }                        # bare no_std
+#   cborld-ex = "0.3"                                    # full std (default)
+#   cborld-ex = { version = "0.3", features = ["alloc"], default-features = false }  # no_std + alloc
+#   cborld-ex = { version = "0.3", features = ["digest"], default-features = false } # no_std + SHA-256
+#   cborld-ex = { version = "0.3", default-features = false }                        # bare no_std
 
 [dependencies]
 ciborium = { version = "0.2", optional = true }
-libm = "0.2"  # Pure-Rust float math for no_std (log2, powf, round). Tiny, zero deps.
+libm = "0.2"  # Pure-Rust float math for no_std (log2, powf, floor). Tiny, zero deps.
 sha2 = { version = "0.10", default-features = false, optional = true }  # SHA-256 for chain digests. Pure Rust, no_std compatible.
 
 [dev-dependencies]
