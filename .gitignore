@@ -17,3 +17,6 @@ Thumbs.db
 # Coverage
 /tarpaulin-report.html
 /coverage/
+
+# Python interoperability runner
+/tests/interop/__pycache__/

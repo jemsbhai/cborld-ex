@@ -10,12 +10,15 @@
 //!     ANNOTATION_TERM_ID: Tag(60100, annotation_bytes)
 //!   }
 
+mod bignum;
+mod map;
+
 use std::collections::BTreeMap;
 
 use ciborium::Value;
 
 use crate::annotation::{
-    decode_annotation, encode_annotation, Annotation, AnnotationError, CBOR_TAG_CBORLD_EX,
+    decode_annotation_full, encode_annotation_full, Annotation, AnnotationError, CBOR_TAG_CBORLD_EX,
 };
 
 /// Wire-level integer key for the annotation block in the CBOR map.
@@ -23,7 +26,7 @@ use crate::annotation::{
 /// implementation convenience. Per §5.3 the term ID and the tag are
 /// distinct identifiers; neither is derived from the other.
 /// CBOR encoding cost: 3 bytes. Compare to "@annotation" string: 12 bytes.
-pub const ANNOTATION_TERM_ID: u64 = CBOR_TAG_CBORLD_EX;
+pub const ANNOTATION_TERM_ID: u64 = 60100;
 
 /// Error type for codec operations.
 #[derive(Debug)]
@@ -147,8 +150,10 @@ impl ContextRegistry {
         doc.iter()
             .map(|(k, v)| {
                 let dk = if let Value::Integer(i) = k {
-                    let code: i128 = (*i).into();
-                    if let Some(s) = self.int_to_key.get(&(code as i64)) {
+                    if let Some(s) = i64::try_from(*i)
+                        .ok()
+                        .and_then(|code| self.int_to_key.get(&code))
+                    {
                         Value::Text(s.clone())
                     } else {
                         k.clone()
@@ -158,8 +163,10 @@ impl ContextRegistry {
                 };
 
                 let dv = if let Value::Integer(i) = v {
-                    let code: i128 = (*i).into();
-                    if let Some(s) = self.int_to_val.get(&(code as i64)) {
+                    if let Some(s) = i64::try_from(*i)
+                        .ok()
+                        .and_then(|code| self.int_to_val.get(&code))
+                    {
                         Value::Text(s.clone())
                     } else {
                         v.clone()
@@ -178,6 +185,32 @@ impl ContextRegistry {
 // Encode
 // =====================================================================
 
+/// Use the shortest exact width for document floats, preserving signed
+/// zero, infinities, map order and annotation bytes. Like Python's
+/// `encode_preferred`, reject NaNs instead of changing their sign or payload.
+/// The existing ciborium writer already minimizes all other floats.
+pub fn encode_preferred(
+    doc: &[(Value, Value)],
+    annotation: &Annotation,
+    registry: Option<&ContextRegistry>,
+) -> Result<Vec<u8>, CodecError> {
+    fn has_nan(value: &Value) -> bool {
+        match value {
+            Value::Float(n) => n.is_nan(),
+            Value::Tag(_, content) => has_nan(content),
+            Value::Array(items) => items.iter().any(has_nan),
+            Value::Map(entries) => entries.iter().any(|(k, v)| has_nan(k) || has_nan(v)),
+            _ => false,
+        }
+    }
+    if doc.iter().any(|(k, v)| has_nan(k) || has_nan(v)) {
+        return Err(CodecError::Cbor(
+            "NaN is outside the preferred document float profile".into(),
+        ));
+    }
+    encode(doc, annotation, registry)
+}
+
 /// Encode a document + annotation to CBOR-LD-ex bytes.
 ///
 /// The document is a list of (key, value) pairs (CBOR map entries).
@@ -195,9 +228,8 @@ pub fn encode(
         doc.to_vec()
     };
 
-    // Encode annotation to bytes
-    let (ann_buf, ann_len) = encode_annotation(annotation)?;
-    let ann_bytes = Value::Bytes(ann_buf[..ann_len].to_vec());
+    // Document annotations include temporal and trigger extensions.
+    let ann_bytes = Value::Bytes(encode_annotation_full(annotation)?);
     let ann_tagged = Value::Tag(CBOR_TAG_CBORLD_EX, Box::new(ann_bytes));
 
     // Build CBOR map: data entries + annotation
@@ -207,7 +239,9 @@ pub fn encode(
         ann_tagged,
     ));
 
-    let cbor_map = Value::Map(entries);
+    // Check the final wire keys, including the reserved annotation entry.
+    let mut cbor_map = Value::Map(entries);
+    map::normalize(&mut cbor_map)?;
 
     let mut buf = Vec::new();
     ciborium::into_writer(&cbor_map, &mut buf).map_err(|e| CodecError::Cbor(format!("{e}")))?;
@@ -224,9 +258,20 @@ pub fn decode(
     data: &[u8],
     registry: Option<&ContextRegistry>,
 ) -> Result<(Vec<(Value, Value)>, Annotation), CodecError> {
-    let cbor_val: Value =
-        ciborium::from_reader(data).map_err(|e| CodecError::Cbor(format!("{e}")))?;
+    let mut cbor_val: Value = ciborium::from_reader(data)
+        .or_else(|error| {
+            if matches!(error, ciborium::de::Error::Semantic(..)) {
+                if let Some(retry) = bignum::segment_wide_negatives(data) {
+                    return ciborium::from_reader(retry.as_slice());
+                }
+            }
+            Err(error)
+        })
+        .map_err(|e| CodecError::Cbor(format!("{e}")))?;
 
+    // Value::Map retains pairs, including duplicates. Validate every map
+    // before the loop below can select one of two equivalent annotations.
+    map::normalize(&mut cbor_val)?;
     let entries = match cbor_val {
         Value::Map(entries) => entries,
         _ => return Err(CodecError::NotAMap),
@@ -264,11 +309,14 @@ pub fn decode(
         _ => return Err(CodecError::Cbor("Annotation is not tagged".into())),
     };
 
-    let annotation = decode_annotation(&ann_bytes)?;
+    let annotation = decode_annotation_full(&ann_bytes)?;
 
     // Decompress document if registry provided
     let doc = if let Some(reg) = registry {
-        reg.decompress(&doc_entries)
+        let expanded = reg.decompress(&doc_entries);
+        // An integer code and a literal text key can expand to the same name.
+        map::check_keys(&expanded)?;
+        expanded
     } else {
         doc_entries
     };
@@ -432,6 +480,41 @@ mod tests {
     // =================================================================
     // Encode/Decode roundtrip — no registry
     // =================================================================
+
+    #[test]
+    fn document_preserves_temporal_and_trigger_extensions() {
+        use crate::temporal::{
+            ExtensionBlock, TemporalBlock, Trigger, DECAY_EXPONENTIAL, TRIGGER_EXPIRY,
+        };
+
+        let mut ann = sample_annotation();
+        ann.extensions = Some(ExtensionBlock {
+            temporal: Some(TemporalBlock {
+                decay_fn: DECAY_EXPONENTIAL,
+                half_life_encoded: 120,
+            }),
+            triggers: Some(vec![Trigger {
+                trigger_type: TRIGGER_EXPIRY,
+                parameter: 128,
+            }]),
+        });
+        let doc = sample_doc();
+        let reg = sample_registry();
+        let wire = encode(&doc, &ann, Some(&reg)).unwrap();
+        assert_eq!(decode(&wire, Some(&reg)).unwrap(), (doc, ann));
+    }
+
+    #[test]
+    fn document_rejects_truncated_temporal_block() {
+        // Tier 1 header followed by a temporal flag with a partial half-life.
+        let wire = [0xa1, 0x19, 0xea, 0xc4, 0xd9, 0xea, 0xc4, 0x42, 0x00, 0x87];
+        assert!(matches!(
+            decode(&wire, None),
+            Err(CodecError::Annotation(AnnotationError::Temporal(
+                crate::temporal::TemporalError::InsufficientData
+            )))
+        ));
+    }
 
     #[test]
     fn test_roundtrip_no_registry() {

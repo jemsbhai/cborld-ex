@@ -10,10 +10,11 @@ categories = ["encoding", "embedded", "no-std::no-alloc"]
 repository = "https://github.com/jemsbhai/cborld-ex"
 readme = "README.md"
 rust-version = "1.70"
+exclude = ["src/security.rs.bak"]
 
 [features]
 default = ["std"]
-std = ["alloc", "digest", "dep:ciborium"]
+std = ["alloc", "digest", "dep:ciborium", "dep:ciborium-ll"]
 alloc = []
 digest = ["dep:sha2"]
 # Feature hierarchy:
@@ -39,7 +40,8 @@ digest = ["dep:sha2"]
 #   cborld-ex = { version = "0.3", default-features = false }                        # bare no_std
 
 [dependencies]
-ciborium = { version = "0.2", optional = true }
+ciborium = { version = "0.2.2", optional = true }
+ciborium-ll = { version = "0.2.2", optional = true }
 libm = "0.2"  # Pure-Rust float math for no_std (log2, powf, floor). Tiny, zero deps.
 sha2 = { version = "0.10", default-features = false, optional = true }  # SHA-256 for chain digests. Pure Rust, no_std compatible.
 

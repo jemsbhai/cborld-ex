@@ -1,12 +1,26 @@
 # Changelog
 
-## 0.3.0 — 2026-11-30
+## 0.3.0 — 2026-12-25
 
-Parity release. A 121-case cross-validation suite against the Python
-reference implementation (cbor-ld-ex 0.3.0) drove five fixes; all
-annotation encodings (every tier and precision mode), temporal
-extensions, and multinomial payloads are now byte-identical between
-the two implementations.
+### Document codec and interoperability
+
+- Preserve temporal blocks and triggers during document round trips.
+- Check nested maps for equivalent keys, including bignums with empty
+  or zero-prefixed magnitudes. Reject reserved annotation keys and registry
+  collisions. Leave integers outside the registry range unchanged.
+- Read negative integers from −2¹²⁸ through −2¹²⁷−1 with stock ciborium
+  0.2.2. The codec retries affected inputs using ciborium-ll and writes
+  the original magnitude without padding.
+- Add opt-in `codec::encode_preferred` for exact document float widths.
+  It rejects NaNs. The default writer retains its existing float policy.
+- Add standalone `security::linked` and `security::compact` provenance
+  formats. Existing chain APIs remain available. Inline Tier 3 provenance
+  interoperability remains unresolved.
+- Add a [shared suite](tests/interop/README.md) with 121 reconstructed
+  cases, 877 map checks and 64 profile cases. The original November
+  runner and its complete case list were unavailable.
+
+### Opinions and annotations
 
 - **Symmetric clamping** in `quantize_binomial`, per FORMAL_MODEL
   §4.2: on overflow, the component with the larger fractional part is
@@ -35,11 +49,12 @@ the two implementations.
   implementation's mode-dependent opinion value. Encoding a payload
   that does not match the header precision mode returns
   `AnnotationError::OpinionModeMismatch`.
-- 363 tests (25 new). Known remaining differences from the Python
-  implementation, both by design: document-level float width follows
-  the CBOR library's preferred serialization, and provenance chains
-  use this crate's compact syndrome-based format rather than
-  FORMAL_MODEL §9.4.
+
+### Rust compatibility
+
+The repository lockfile supports Rust 1.70 across the feature matrix.
+Use Rust 1.81 or later for packaging and fresh default builds with the
+current dependency graph. Applications on 1.70 need a compatible lockfile.
 
 ## 0.2.0 — 2026-11-25
 

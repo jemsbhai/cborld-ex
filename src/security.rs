@@ -20,6 +20,11 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+#[cfg(feature = "alloc")]
+pub mod compact;
+#[cfg(feature = "alloc")]
+pub mod linked;
+
 // ---------------------------------------------------------------------------
 // Byzantine Fusion Metadata — 4 bytes (32 bits)
 //
