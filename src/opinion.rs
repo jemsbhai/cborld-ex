@@ -509,6 +509,12 @@ pub enum QuantizedMultinomial {
 /// parts (they rounded up the most); excess < 0: increment those
 /// with the SMALLEST fractional parts. Lower index wins ties —
 /// matching Python's `sorted(..., key=lambda i: (∓fracs[i], i))`.
+///
+/// In the excess > 0 branch only components with v[i] >= 1 are
+/// eligible for decrement: under round-half-to-even a component
+/// with x * mv = 0.5 has frac 0.5 but v = 0, and decrementing it
+/// would yield -1 (Theorem 3(iii)). At least 2 * excess components
+/// are always eligible.
 #[cfg(feature = "alloc")]
 fn simplex_project(values: &[f64], mv: u16) -> Vec<u16> {
     let mv_f = mv as f64;
@@ -526,7 +532,8 @@ fn simplex_project(values: &[f64], mv: u16) -> Vec<u16> {
 
     if excess > 0 {
         // Sort indices by frac DESCENDING, lower index wins ties.
-        let mut ranked: Vec<usize> = (0..v.len()).collect();
+        // Only components with v[i] >= 1 are eligible (Theorem 3(iii)).
+        let mut ranked: Vec<usize> = (0..v.len()).filter(|&i| v[i] >= 1).collect();
         ranked.sort_by(|&i, &j| {
             fracs[j]
                 .partial_cmp(&fracs[i])
@@ -550,6 +557,12 @@ fn simplex_project(values: &[f64], mv: u16) -> Vec<u16> {
         }
     }
 
+    // Defense in depth: the projection must keep every component in
+    // [0, mv]. Fail loudly here rather than wrap through the cast.
+    assert!(
+        v.iter().all(|&x| x >= 0 && x <= mv as i64),
+        "simplex_project: component out of range [0, mv]"
+    );
     v.iter().map(|&x| x as u16).collect()
 }
 
@@ -1452,6 +1465,123 @@ mod tests {
 
             let back = decode_multinomial_bytes(&bytes, 8).unwrap();
             assert_eq!(back, q);
+        }
+
+        #[test]
+        fn test_multi_projection_half_quantum_tie_beliefs() {
+            // Regression (Theorem 3(iii), fix (a), 2026-12-27): scaled
+            // components (0.5, 1.5, 1.5, 251.5) at M = 255 round
+            // ties-to-even to (0, 2, 2, 252), excess = 1. The old
+            // Step 4 decremented the v = 0 component to -1, which the
+            // unchecked cast wrapped to 65535. Decrement candidates
+            // are now restricted to v[i] >= 1.
+            let q = quantize_multinomial(
+                &[0.5 / 255.0, 1.5 / 255.0, 1.5 / 255.0],
+                251.5 / 255.0,
+                &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+                8,
+            )
+            .unwrap();
+            let (beliefs, u_q, base_rates) = match &q {
+                QuantizedMultinomial::Int {
+                    beliefs,
+                    uncertainty,
+                    base_rates,
+                } => (beliefs.clone(), *uncertainty, base_rates.clone()),
+                _ => panic!("expected Int"),
+            };
+            assert_eq!(beliefs, [0, 1, 2]);
+            assert_eq!(u_q, 252);
+            assert_eq!(base_rates, [85, 85, 85]);
+            assert_eq!(beliefs.iter().sum::<u16>() + u_q, 255);
+            assert!(beliefs.iter().all(|&b| b != u16::MAX));
+        }
+
+        #[test]
+        fn test_multi_projection_half_quantum_tie_base_rates() {
+            // Same half-quantum tie pattern in the base-rate
+            // projection: previously base_rates[0] wrapped to 65535.
+            let q = quantize_multinomial(
+                &[0.25; 4],
+                0.0,
+                &[0.5 / 255.0, 1.5 / 255.0, 1.5 / 255.0, 251.5 / 255.0],
+                8,
+            )
+            .unwrap();
+            let (beliefs, u_q, base_rates) = match &q {
+                QuantizedMultinomial::Int {
+                    beliefs,
+                    uncertainty,
+                    base_rates,
+                } => (beliefs.clone(), *uncertainty, base_rates.clone()),
+                _ => panic!("expected Int"),
+            };
+            assert_eq!(base_rates, [0, 1, 2, 252]);
+            assert_eq!(base_rates.iter().sum::<u16>(), 255);
+            assert!(base_rates.iter().all(|&a| a != u16::MAX));
+            assert_eq!(beliefs.iter().sum::<u16>() + u_q, 255);
+        }
+
+        #[test]
+        fn test_multi_projection_property_half_integer_grid() {
+            // Property: over randomized half-integer compositions
+            // (maximal exact ties) at 8 and 16 bits, the projection
+            // yields sum = M exactly and every component in [0, M],
+            // for beliefs + u and for base rates.
+            // Deterministic xorshift64 PRNG; no external crates.
+            let mut state: u64 = 0x2026_1227_0000_0001;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let composition = |next: &mut dyn FnMut() -> u64, m: usize, total_half: u32| {
+                let mut cuts: Vec<u32> = (0..m - 1)
+                    .map(|_| (next() % (total_half as u64 + 1)) as u32)
+                    .collect();
+                cuts.sort_unstable();
+                let mut parts = Vec::with_capacity(m);
+                let mut prev = 0u32;
+                for c in cuts {
+                    parts.push(c - prev);
+                    prev = c;
+                }
+                parts.push(total_half - prev);
+                parts
+            };
+
+            for precision in [8u8, 16] {
+                let mv: u32 = (1u32 << precision) - 1;
+                for _ in 0..200 {
+                    let k = 1 + (next() % 8) as usize;
+                    let bu = composition(&mut next, k + 1, 2 * mv);
+                    let br = composition(&mut next, k, 2 * mv);
+                    let beliefs: Vec<f64> = bu[..k]
+                        .iter()
+                        .map(|&p| (p as f64 / 2.0) / mv as f64)
+                        .collect();
+                    let u = (bu[k] as f64 / 2.0) / mv as f64;
+                    let base_rates: Vec<f64> =
+                        br.iter().map(|&p| (p as f64 / 2.0) / mv as f64).collect();
+
+                    let q = quantize_multinomial(&beliefs, u, &base_rates, precision).unwrap();
+                    match &q {
+                        QuantizedMultinomial::Int {
+                            beliefs: bq,
+                            uncertainty: uq,
+                            base_rates: aq,
+                        } => {
+                            assert_eq!(bq.iter().map(|&x| x as u32).sum::<u32>() + *uq as u32, mv);
+                            assert!(bq.iter().all(|&x| (x as u32) <= mv));
+                            assert!((*uq as u32) <= mv);
+                            assert_eq!(aq.iter().map(|&x| x as u32).sum::<u32>(), mv);
+                            assert!(aq.iter().all(|&x| (x as u32) <= mv));
+                        }
+                        _ => panic!("expected Int"),
+                    }
+                }
+            }
         }
 
         #[test]
